@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -13,6 +14,16 @@ type Input struct {
 	SudoPass string `json:"sudo_pass"`
 	Lang     string `json:"lang"`
 }
+
+const (
+	pkg            = "org.freedesktop.Platform.openh264"
+	branch         = "2.5.1"
+	ref            = pkg + "/x86_64/" + branch
+	expectedSoName = "libopenh264.so.2.5.1"
+	// .so от Cisco ~1.6 МБ; ловим случай "0 байт" / placeholder при 403 от apply_extra
+	minSoSize = 1_000_000
+	proxyAddr = "http://127.0.0.1:7890"
+)
 
 func main() {
 	var inp Input
@@ -23,73 +34,124 @@ func main() {
 		fatal("flatpak не найден")
 	}
 
-	proxyAddr := "http://127.0.0.1:7890"
+	state("preparing")
+	ensureFlathubSystem(inp.SudoPass)
+	ensureFlathubUser()
 
-	// Шаг 1 — добавляем flathub в user если нет
-	log("Проверяем flathub remote...")
-	out, _ := exec.Command("runuser", "-u", "deck", "--",
+	log("Снимаем маски на openh264 (system + user)...")
+	runSudo(inp.SudoPass, "flatpak", "mask", "--system", "--remove", pkg)
+	exec.Command("runuser", "-u", "deck", "--",
+		"flatpak", "mask", "--user", "--remove", pkg).Run()
+
+	// ----------------------------------------------------------------
+	// SYSTEM scope — главный кейс.
+	// KDE Application Platform, Freedesktop SDK и обновления через Discover
+	// живут в системном flatpak и ищут расширение openh264 в том же scope.
+	// Если расширение есть только в --user — system-рантаймы его не видят
+	// и при каждом update пытаются доставить openh264 заново, попадая
+	// на 403 от ciscobinary.openh264.org (без нашего VPN-тоннеля).
+	// ----------------------------------------------------------------
+	state("installing-system")
+	log("Устанавливаем openh264 в system (через тоннель)...")
+	rc := runSudo(inp.SudoPass,
 		"env",
 		"http_proxy="+proxyAddr,
 		"https_proxy="+proxyAddr,
 		"HTTP_PROXY="+proxyAddr,
 		"HTTPS_PROXY="+proxyAddr,
-		"flatpak", "remotes", "--user").Output()
-	if !strings.Contains(string(out), "flathub") {
-		log("Добавляем flathub remote в user space...")
-		rc := runStream("runuser", "-u", "deck", "--",
-			"env",
-			"http_proxy="+proxyAddr,
-			"https_proxy="+proxyAddr,
-			"HTTP_PROXY="+proxyAddr,
-			"HTTPS_PROXY="+proxyAddr,
-			"flatpak", "remote-add", "--user", "--if-not-exists",
-			"flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo")
-		if rc != 0 {
-			fatal("Не удалось добавить flathub remote")
-		}
-	} else {
-		log("flathub remote уже есть")
-	}
-
-	// Шаг 2 — снимаем маски (system + user)
-	state("unmasking")
-	log("Снимаем маску системного репозитория...")
-	runSudo(inp.SudoPass, "flatpak", "mask", "--system", "--remove",
-		"org.freedesktop.Platform.openh264")
-
-	log("Снимаем маску пользовательского репозитория...")
-	exec.Command("runuser", "-u", "deck", "--", "flatpak", "mask", "--user", "--remove",
-		"org.freedesktop.Platform.openh264").Run()
-
-	// Шаг 3 — устанавливаем в USER (без sudo, flathub теперь есть)
-	state("installing")
-	log("Устанавливаем org.freedesktop.Platform.openh264/x86_64/2.5.1 (user)...")
-	rc := runStream("runuser", "-u", "deck", "--",
-		"env",
-		"http_proxy="+proxyAddr,
-		"https_proxy="+proxyAddr,
-		"HTTP_PROXY="+proxyAddr,
-		"HTTPS_PROXY="+proxyAddr,
-		"flatpak", "install", "-y", "--user", "flathub",
-		"org.freedesktop.Platform.openh264/x86_64/2.5.1")
+		"flatpak", "install", "-y", "--system", "flathub", ref)
 	if rc != 0 {
-		// "already installed" даёт ненулевой код — проверяем через list
-		log("Установка вернула ненулевой код, проверяем наличие пакета...")
+		log(fmt.Sprintf("flatpak install --system вернул код %d, проверяем .so напрямую...", rc))
+	}
+	if err := verifySoFile("--system"); err != nil {
+		fatal("system: " + err.Error())
+	}
+	log("OK: system-установка корректна.")
+	progress(60)
+
+	// ----------------------------------------------------------------
+	// USER scope — дополнительно.
+	// Покрывает user-flatpak-приложения (если пользователь ставит что-то в --user).
+	// Если падает — это не критично, system достаточно для основной массы пакетов.
+	// ----------------------------------------------------------------
+	state("installing-user")
+	log("Устанавливаем openh264 в user (через тоннель)...")
+	rc = runStream("runuser", "-u", "deck", "--",
+		"env",
+		"http_proxy="+proxyAddr,
+		"https_proxy="+proxyAddr,
+		"HTTP_PROXY="+proxyAddr,
+		"HTTPS_PROXY="+proxyAddr,
+		"flatpak", "install", "-y", "--user", "flathub", ref)
+	if rc != 0 {
+		log(fmt.Sprintf("flatpak install --user вернул код %d, проверяем .so напрямую...", rc))
+	}
+	if err := verifySoFile("--user"); err != nil {
+		log("WARN: user-установка не прошла верификацию: " + err.Error())
+		log("(это не критично, если у вас нет user-flatpak приложений)")
+	} else {
+		log("OK: user-установка корректна.")
 	}
 
-	// Шаг 4 — проверяем через flatpak list --user
 	state("verifying")
-	log("Проверяем установку...")
-	userOut, _ := exec.Command("runuser", "-u", "deck", "--", "flatpak", "list", "--user", "--columns=application,branch").Output()
-	sysOut, _ := exec.Command("flatpak", "list", "--system", "--columns=application,branch").Output()
-	allOut := string(userOut) + string(sysOut)
-	if !strings.Contains(allOut, "openh264") {
-		fatal("openh264 не найден после установки")
-	}
-
 	progress(100)
 	log("Готово! OpenH264 установлен.")
 	done(0)
+}
+
+// verifySoFile проверяет, что в deploy-директории расширения
+// (для указанного scope: --system или --user) реально лежит .so
+// нормального размера. Cisco периодически отдаёт 403 на бинарь,
+// и flatpak в таком случае "успешно" завершает install, оставляя
+// extra/ без .so — этот случай мы ловим здесь.
+func verifySoFile(scope string) error {
+	out, err := exec.Command("flatpak", "info", scope, "-l", pkg+"//"+branch).Output()
+	if err != nil {
+		return fmt.Errorf("не найден deploy-путь (%s): %v", scope, err)
+	}
+	deployDir := strings.TrimSpace(string(out))
+	if deployDir == "" {
+		return fmt.Errorf("пустой deploy-путь (%s)", scope)
+	}
+	soPath := filepath.Join(deployDir, "files", "extra", expectedSoName)
+	st, err := os.Stat(soPath)
+	if err != nil {
+		return fmt.Errorf("%s отсутствует: %v", soPath, err)
+	}
+	if st.Size() < minSoSize {
+		return fmt.Errorf("%s подозрительно мал (%d байт) — apply_extra, видимо, не докачал бинарь от Cisco",
+			soPath, st.Size())
+	}
+	return nil
+}
+
+func ensureFlathubSystem(pass string) {
+	out, _ := exec.Command("flatpak", "remotes", "--system").Output()
+	if strings.Contains(string(out), "flathub") {
+		log("flathub remote (system) уже есть")
+		return
+	}
+	log("Добавляем flathub remote в system...")
+	runSudo(pass, "flatpak", "remote-add", "--system", "--if-not-exists",
+		"flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo")
+}
+
+func ensureFlathubUser() {
+	out, _ := exec.Command("runuser", "-u", "deck", "--",
+		"flatpak", "remotes", "--user").Output()
+	if strings.Contains(string(out), "flathub") {
+		log("flathub remote (user) уже есть")
+		return
+	}
+	log("Добавляем flathub remote в user space...")
+	runStream("runuser", "-u", "deck", "--",
+		"env",
+		"http_proxy="+proxyAddr,
+		"https_proxy="+proxyAddr,
+		"HTTP_PROXY="+proxyAddr,
+		"HTTPS_PROXY="+proxyAddr,
+		"flatpak", "remote-add", "--user", "--if-not-exists",
+		"flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo")
 }
 
 func log(msg string)   { fmt.Println("LOG:" + msg) }
@@ -98,16 +160,13 @@ func progress(n int)   { fmt.Printf("PROGRESS:%d\n", n) }
 func done(rc int)      { fmt.Printf("DONE:%d\n", rc) }
 func fatal(msg string) { log("ОШИБКА: " + msg); done(1); os.Exit(1) }
 
+// runSudo запускает команду через sudo -E (env preserved), стримит её вывод.
+// Заменяет старую тихую runSudo — теперь видно, что делает flatpak install --system.
 func runSudo(pass, cmd string, args ...string) int {
-	c := exec.Command("sudo", append([]string{"-S", "-k", "-p", "", "-E", "--", cmd}, args...)...)
+	full := append([]string{"-S", "-k", "-p", "", "-E", "--", cmd}, args...)
+	c := exec.Command("sudo", full...)
 	c.Stdin = strings.NewReader(pass + "\n")
-	if err := c.Run(); err != nil {
-		if e, ok := err.(*exec.ExitError); ok {
-			return e.ExitCode()
-		}
-		return 1
-	}
-	return 0
+	return runStreamCmd(c)
 }
 
 func runStream(cmd string, args ...string) int {
