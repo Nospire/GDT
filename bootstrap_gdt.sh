@@ -1,213 +1,54 @@
 #!/usr/bin/env bash
+# Installs or updates Geekcom Deck Tools: curl -fsSL https://gdt.geekcom.org/gdt | bash
 set -euo pipefail
 
-INSTALL_DIR="${HOME}/.scripts/geekcom-deck-tools"
-REPO="Nospire/GDT-v2"
-BASE_URL="https://github.com/${REPO}/releases/latest/download"
-CONFIG_DIR="${HOME}/.config/gdt"
+DIR="$HOME/.scripts/geekcom-deck-tools"
+URL="${GDT_URL:-https://github.com/Nospire/GDT/releases/latest/download}"
+FILE="gdt-linux-x86_64.tar.gz"
 
-# ===== Language detection =====
-if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
-    LANG_MODE="ru"
-else
-    LANG_MODE="en"
-fi
+say() { printf '%s\n' "$1" "  $2"; }
+fail() { say "Ошибка: $1" "Error: $2" >&2; exit 1; }
 
-msg() {
-    local ru="$1" en="$2"
-    if [[ "$LANG_MODE" == "ru" ]]; then
-        printf "%s\n" "$ru"
-    else
-        printf "%s\n" "$en"
-    fi
-}
+grep -q '^ID=steamos' /etc/os-release || fail "это только для SteamOS" "this is for SteamOS only"
 
-ok()   { printf "[OK] %s\n" "$*"; }
-info() { printf "[..] %s\n" "$*"; }
-err()  { printf "[ERR] %s\n" "$*" >&2; }
+mkdir -p "$DIR"
+# Next to the target, so that the final move is a rename and never leaves half a file.
+TMP="$(mktemp -d "$DIR/.new.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
 
-trap 'stty echo 2>/dev/null || true' EXIT INT TERM
+say "Скачиваем Geekcom Deck Tools" "Downloading Geekcom Deck Tools"
+curl -fL --retry 3 --progress-bar -o "$TMP/$FILE" "$URL/$FILE" \
+    && curl -fsSL --retry 3 -o "$TMP/$FILE.sha256" "$URL/$FILE.sha256" \
+    || fail "не скачалось, проверьте интернет" "download failed, check your internet"
+(cd "$TMP" && sha256sum -c --quiet "$FILE.sha256") \
+    || fail "файл скачался с ошибкой, запустите ещё раз" "the file is damaged, run this again"
 
-echo ""
-echo "========================================"
-echo "  Geekcom Deck Tools - GDT installer"
-echo "========================================"
-echo ""
+mkdir "$TMP/files"
+tar -xzf "$TMP/$FILE" -C "$TMP/files"
+for f in gdt sing-box gdt.png; do mv -f "$TMP/files/$f" "$DIR/$f"; done
+# Left over from 1.x.
+rm -rf "$DIR/modules" "$DIR/.version"
 
-# ===== 1. Check SteamOS =====
-if ! grep -q 'steamos' /etc/os-release 2>/dev/null; then
-    err "$(msg "Этот скрипт предназначен только для Steam Deck (SteamOS)." \
-              "This script is for Steam Deck (SteamOS) only.")"
-    exit 1
-fi
-
-# ===== 2. TTY warning =====
-if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
-    msg "ВНИМАНИЕ: вы в режиме TTY." \
-        "WARNING: You are in TTY mode."
-    echo ""
-    msg "GDT — графическое приложение, оно требует рабочий стол." \
-        "GDT is a graphical app and requires desktop mode."
-    msg "Нажмите Ctrl+Alt+F7 чтобы вернуться в рабочий стол." \
-        "Press Ctrl+Alt+F7 to return to desktop mode."
-    echo ""
-    msg "Если вам нужно обновить SteamOS из TTY — используйте NGDT:" \
-        "If you need to update SteamOS from TTY — use NGDT instead:"
-    echo "  curl -fsSL https://fix.geekcom.org/ngdt | bash"
-    echo ""
-    printf "$(msg "Продолжить всё равно? [y/N]: " "Continue anyway? [y/N]: ")"
-    IFS= read -r REPLY </dev/tty || true
-    if [[ "${REPLY:-n}" != "y" && "${REPLY:-n}" != "Y" ]]; then
-        msg "Отмена." "Aborted."
-        exit 0
-    fi
-    echo ""
-fi
-
-# ===== 3. Check/create deck password =====
-PASSWD_STATUS="$(passwd -S deck 2>/dev/null | awk '{print $2}')"
-if [[ "$PASSWD_STATUS" == "L" || "$PASSWD_STATUS" == "NP" ]]; then
-    msg "Пароль пользователя deck не задан." \
-        "No password set for user deck."
-    msg "Пароль нужен для системных операций." \
-        "A password is required for system operations."
-    msg "Придумайте и введите пароль:" \
-        "Please create a password:"
-    echo ""
-    passwd deck
-    echo ""
-fi
-
-# ===== Check what needs to be done =====
-NEEDS_UPDATE=true
-VERSION_FILE="$INSTALL_DIR/.version"
-
-CURRENT_VER=""
-if [[ -f "$VERSION_FILE" ]]; then
-    CURRENT_VER=$(cat "$VERSION_FILE")
-fi
-
-LATEST_VER=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-    | grep '"tag_name"' | cut -d'"' -f4 || echo "")
-
-if [[ -n "$CURRENT_VER" && "$CURRENT_VER" == "$LATEST_VER" ]]; then
-    ok "$(msg "GDT актуален ($CURRENT_VER). Запускаем..." "GDT is up to date ($CURRENT_VER). Launching...")"
-    nohup "$INSTALL_DIR/gdt" >/dev/null 2>&1 &
-    disown
-    sleep 1
-    exit 0
-fi
-
-# ===== 4. Check webkit (no sudo needed) =====
-if pacman -Q webkit2gtk-4.1 >/dev/null 2>&1; then
-    ok "$(msg "webkit2gtk-4.1 найден" "webkit2gtk-4.1 found")"
-    NEEDS_SUDO=false
-else
-    NEEDS_SUDO=true
-fi
-
-# ===== Ask sudo only if webkit missing =====
-GDT_SUDO_PASS=""
-if [[ "$NEEDS_SUDO" == "true" ]]; then
-    printf "[..] $(msg "Введите пароль sudo (ввод скрыт): " "Enter sudo password (hidden): ")"
-    stty -echo </dev/tty
-    IFS= read -r GDT_SUDO_PASS </dev/tty || true
-    stty echo </dev/tty
-    printf "\n"
-
-    if [[ -z "$GDT_SUDO_PASS" ]]; then
-        err "$(msg "Пустой пароль." "Empty password.")"
-        exit 1
-    fi
-
-    if ! printf '%s\n' "$GDT_SUDO_PASS" | sudo -S -k -p '' true >/dev/null 2>&1; then
-        err "$(msg "Неверный пароль sudo." "Wrong sudo password.")"
-        exit 1
-    fi
-
-    ok "$(msg "sudo активирован" "sudo activated")"
-    export GDT_SUDO_PASS
-fi
-
-# ===== 5. Install webkit if needed =====
-if [[ "$NEEDS_SUDO" == "true" ]]; then
-    msg "webkit2gtk-4.1 не найден. Устанавливаем..." \
-        "webkit2gtk-4.1 not found. Installing..."
-
-    if ! printf '%s\n' "$GDT_SUDO_PASS" | sudo -S -k -p '' bash -c \
-            'echo y | steamos-devmode enable' 2>&1 | tail -5; then
-        err "$(msg "Не удалось включить режим разработчика." "Failed to enable dev mode.")"
-        exit 1
-    fi
-
-    if ! printf '%s\n' "$GDT_SUDO_PASS" | sudo -S -k -p '' \
-            pacman -S --noconfirm --needed webkit2gtk-4.1 2>&1; then
-        err "$(msg "Не удалось установить webkit2gtk-4.1." "Failed to install webkit2gtk-4.1.")"
-        exit 1
-    fi
-
-    ok "$(msg "webkit2gtk-4.1 установлен" "webkit2gtk-4.1 installed")"
-fi
-
-# ===== 6. Download binaries =====
-info "$(msg "Создаём ${INSTALL_DIR}..." "Creating ${INSTALL_DIR}...")"
-mkdir -p "$INSTALL_DIR/modules"
-
-info "$(msg "Скачиваем gdt..." "Downloading gdt...")"
-curl -fsSL --progress-bar -o "$INSTALL_DIR/gdt" "${BASE_URL}/gdt"
-chmod +x "$INSTALL_DIR/gdt"
-ok "$(msg "gdt готов" "gdt ready")"
-
-info "$(msg "Скачиваем sing-box..." "Downloading sing-box...")"
-curl -fsSL --progress-bar -o "$INSTALL_DIR/sing-box" "${BASE_URL}/sing-box"
-chmod +x "$INSTALL_DIR/sing-box"
-ok "$(msg "sing-box готов" "sing-box ready")"
-
-info "$(msg "Скачиваем модули..." "Downloading modules...")"
-for mod in steamos-update flatpak-update openh264-fix; do
-    curl -fsSL --progress-bar -o "$INSTALL_DIR/modules/${mod}" "${BASE_URL}/${mod}"
-    chmod +x "$INSTALL_DIR/modules/${mod}"
-    ok "$(msg "${mod} готов" "${mod} ready")"
-done
-
-echo "$LATEST_VER" > "$INSTALL_DIR/.version"
-
-# ===== 7. Config =====
-mkdir -p "$CONFIG_DIR"
-if [[ ! -f "${CONFIG_DIR}/config.yaml" ]]; then
-    info "$(msg "Копируем config.example.yaml..." "Copying config.example.yaml...")"
-    curl -fsSL -o "${CONFIG_DIR}/config.yaml" \
-        "https://raw.githubusercontent.com/${REPO}/master/config.example.yaml"
-    ok "$(msg "Конфиг создан" "Config created")"
-else
-    ok "$(msg "Конфиг уже есть" "Config already exists")"
-fi
-
-# ===== 8. Desktop file =====
-DESKTOP_DIR="${HOME}/.local/share/applications"
-mkdir -p "$DESKTOP_DIR"
-cat > "${DESKTOP_DIR}/gdt.desktop" << DESKTOP
+APPS="$HOME/.local/share/applications"
+mkdir -p "$APPS"
+cat > "$APPS/gdt.desktop" <<DESKTOP
 [Desktop Entry]
-Name=Geekcom Deck Tools
-Comment=Steam Deck management tools
-Exec=${INSTALL_DIR}/gdt
-Icon=applications-system
-Terminal=false
 Type=Application
+Name=Geekcom Deck Tools
+Comment=Обновление SteamOS и приложений
+Exec=$DIR/gdt
+Icon=$DIR/gdt.png
+Terminal=false
 Categories=System;
 DESKTOP
+DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+if [[ -d "$DESKTOP_DIR" ]]; then
+    install -m 755 "$APPS/gdt.desktop" "$DESKTOP_DIR/gdt.desktop"
+fi
 
-cp "${DESKTOP_DIR}/gdt.desktop" "${HOME}/Desktop/gdt.desktop" 2>/dev/null || true
-chmod +x "${HOME}/Desktop/gdt.desktop" 2>/dev/null || true
-update-desktop-database "${DESKTOP_DIR}" 2>/dev/null || true
-
-ok "$(msg "Ярлык создан" "Desktop entry created")"
-
-echo ""
-ok "$(msg "Установка завершена. Запускаем GDT..." "Installation complete. Starting GDT...")"
-echo ""
-
-# ===== 9. Launch GDT =====
-nohup "$INSTALL_DIR/gdt" >/dev/null 2>&1 &
-disown
-exit 0
+if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+    say "Готово, запускаем" "Done, starting"
+    nohup "$DIR/gdt" >/dev/null 2>&1 &
+else
+    say "Готово. Откройте ярлык на рабочем столе" "Done. Open the icon on the desktop"
+fi

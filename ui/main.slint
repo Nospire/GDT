@@ -1,0 +1,436 @@
+// One screen: three jobs, each with its state and one button.
+import { ScrollView, LineEdit, Palette } from "std-widgets.slint";
+import "Nunito-Regular.ttf";
+import "Nunito-ExtraBold.ttf";
+
+// Same colours as geekcom-setup.
+global Colors {
+    out property <color> background: #16181e;
+    out property <color> surface: #1f222a;
+    out property <color> border: #2c303a;
+    out property <color> text: #eceff5;
+    out property <color> muted: #98a1b3;
+    out property <color> accent: #0b78b8;
+    out property <color> positive: #4fc98a;
+    out property <color> warning: #e0a84a;
+    out property <color> error: #f2705e;
+}
+
+export enum Phase { idle, attention, running, done, failed }
+
+export struct Job {
+    status: string,
+    button: string,
+    primary: bool,
+    phase: Phase,
+    progress: float, // 0..1; below zero: unknown yet
+}
+
+component Label inherits Text {
+    color: Colors.text;
+    font-family: "Nunito";
+    font-size: 15px;
+}
+
+component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 48px;
+    min-width: 150px;
+    border-radius: 10px;
+    opacity: enabled ? 1 : 0.4;
+    background: primary ? (touch.pressed ? Colors.accent.darker(0.2) : Colors.accent)
+        : (touch.pressed ? Colors.border : Colors.background);
+    border-width: focus.has-focus ? 2px : primary ? 0px : 1px;
+    border-color: focus.has-focus ? Colors.text : Colors.border;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        Label {
+            text: root.text;
+            font-weight: 800;
+            font-size: 16px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component TextButton inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    height: 44px;
+    border-radius: 8px;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Colors.text;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    focus := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Label {
+            text: root.text;
+            color: touch.has-hover ? Colors.text : Colors.muted;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// One half of the RU / EN switch.
+component Choice inherits Rectangle {
+    in property <string> text;
+    in property <bool> chosen;
+    callback clicked();
+    width: 48px;
+    border-radius: 8px;
+    background: chosen ? Colors.accent : transparent;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Colors.text;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-action-default => { root.clicked(); }
+    focus := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    Label {
+        text: root.text;
+        font-weight: 800;
+        color: root.chosen ? Colors.text : Colors.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component Sheet inherits Rectangle {
+    background: #000000b0;
+    TouchArea { } // nothing underneath may be pressed
+    Rectangle {
+        width: 460px;
+        height: inside.preferred-height;
+        // High on the screen: the Deck's on-screen keyboard covers the bottom.
+        y: 60px;
+        border-radius: 16px;
+        background: Colors.surface;
+        border-width: 1px;
+        border-color: Colors.border;
+        inside := VerticalLayout {
+            padding: 24px;
+            @children
+        }
+    }
+}
+
+component JobCard inherits Rectangle {
+    in property <string> title;
+    in property <string> about;
+    in property <Job> job;
+    in property <bool> enabled;
+    callback clicked();
+    min-height: job.phase == Phase.running ? 128px : 104px;
+    max-height: 150px;
+    vertical-stretch: 1;
+    border-radius: 12px;
+    background: Colors.surface;
+    border-width: 1px;
+    border-color: job.phase == Phase.running ? Colors.accent : Colors.border;
+    HorizontalLayout {
+        padding: 18px;
+        padding-left: 22px;
+        spacing: 20px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 3px;
+            Label { text: root.title; font-weight: 800; font-size: 20px; }
+            Label { text: root.about; color: Colors.muted; overflow: elide; }
+            Label {
+                text: job.status;
+                overflow: elide;
+                color: job.phase == Phase.done ? Colors.positive
+                    : job.phase == Phase.failed ? Colors.error
+                    : job.phase == Phase.attention ? Colors.warning : Colors.text;
+            }
+            if job.phase == Phase.running: VerticalLayout {
+                padding-top: 8px;
+                track := Rectangle {
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Colors.border;
+                    clip: true;
+                    Rectangle {
+                        property <float> sweep: mod(animation-tick(), 1600ms) / 1600ms;
+                        x: job.progress < 0 ? track.width * (sweep * 1.3 - 0.3) : 0px;
+                        width: track.width * (job.progress < 0 ? 0.3 : min(1, job.progress));
+                        border-radius: 3px;
+                        background: Colors.accent;
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                width: 190px;
+                text: job.button;
+                primary: job.primary;
+                enabled: root.enabled;
+                clicked => { root.clicked(); }
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Geekcom Deck Tools";
+    icon: @image-url("geekcom-app.png");
+    preferred-width: 900px;
+    preferred-height: 660px;
+    min-width: 640px;
+    min-height: 560px;
+    background: Colors.background;
+    default-font-family: "Nunito";
+
+    in-out property <bool> ru: true;
+    in property <string> version;
+    in property <string> update;   // a newer GDT, "" when there is none
+    in property <[Job]> jobs;
+    in property <bool> busy;
+    in property <string> log;
+    in-out property <bool> details;
+    // "" | "enter" | "create"
+    in-out property <string> password-mode;
+    in property <string> password-error;
+    in-out property <bool> password-checking;
+    in property <bool> password-known;
+    in-out property <bool> close-asked;
+
+    callback job-clicked(int);
+    callback password-wanted();
+    callback password-given(string, string, bool);
+    callback language-chosen(bool);
+    callback stop-and-close();
+    callback open-link(string);
+    callback keyboard(string); // "open" | "close"
+    callback update-self();
+
+    init => { Palette.color-scheme = ColorScheme.dark; }
+
+    function t(r: string, e: string) -> string { return root.ru ? r : e; }
+
+    VerticalLayout {
+        padding: 22px;
+        padding-bottom: 10px;
+        spacing: 12px;
+
+        HorizontalLayout {
+            spacing: 14px;
+            Image { source: @image-url("geekcom-app.png"); width: 48px; height: 48px; }
+            Label { text: "Geekcom Deck Tools"; font-weight: 800; font-size: 22px; horizontal-stretch: 1; vertical-alignment: center; }
+            if root.update != "": VerticalLayout {
+                alignment: center;
+                Button {
+                    text: t("Обновить до ", "Update to ") + root.update;
+                    enabled: !root.busy;
+                    clicked => { root.update-self(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    height: 44px;
+                    width: password-state.preferred-width;
+                    password-state := HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 9px;
+                                height: 9px;
+                                border-radius: 4.5px;
+                                background: root.password-known ? Colors.positive : Colors.warning;
+                            }
+                        }
+                        if root.password-known: Label { text: t("Пароль введён", "Password entered"); vertical-alignment: center; }
+                        if !root.password-known: TextButton {
+                            text: t("Ввести пароль", "Enter password");
+                            clicked => { root.password-wanted(); }
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 44px;
+                    border-radius: 10px;
+                    background: Colors.surface;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    HorizontalLayout {
+                        padding: 4px;
+                        Choice { text: "RU"; chosen: root.ru; clicked => { root.language-chosen(true); } }
+                        Choice { text: "EN"; chosen: !root.ru; clicked => { root.language-chosen(false); } }
+                    }
+                }
+            }
+        }
+
+        for job[i] in root.jobs: JobCard {
+            title: i == 0 ? "SteamOS" : i == 1 ? t("Приложения Flatpak", "Flatpak apps") : t("Видеокодек OpenH264", "OpenH264 video codec");
+            about: i == 0 ? t("Обновление системы, когда серверы Valve недоступны", "System update when Valve servers are unreachable")
+                : i == 1 ? t("Всё, что установлено из Discover", "Everything installed from Discover")
+                : t("Исправляет ошибку 403 при обновлении приложений", "Fixes error 403 when updating apps");
+            job: job;
+            enabled: !root.busy || job.phase == Phase.running;
+            clicked => { root.job-clicked(i); }
+        }
+
+        log-box := Rectangle {
+            visible: root.details;
+            max-height: root.details ? 10000px : 0px;
+            min-height: root.details ? 120px : 0px;
+            vertical-stretch: root.details ? 3 : 0;
+            border-radius: 12px;
+            background: #0b0c0f;
+            scroll := ScrollView {
+                x: 14px;
+                y: 10px;
+                width: parent.width - 28px;
+                height: parent.height - 20px;
+                viewport-width: self.visible-width;
+                viewport-height: max(self.visible-height, log-text.preferred-height);
+                log-text := TextInput {
+                    width: parent.width;
+                    text: root.log;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    color: Colors.muted;
+                    font-family: "Nunito";
+                    font-size: 14px;
+                    changed text => { scroll.viewport-y = min(0px, scroll.visible-height - scroll.viewport-height); }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 2px;
+            TextButton {
+                text: root.details ? t("Скрыть подробности", "Hide details") : t("Подробности", "Details");
+                clicked => { root.details = !root.details; }
+            }
+            if root.details: TextButton { text: t("Скопировать", "Copy"); clicked => { log-text.select-all(); log-text.copy(); } }
+            Rectangle { horizontal-stretch: 1; }
+            TextButton { text: t("Новости", "News"); clicked => { root.open-link("https://t.me/geekcomdeck_news"); } }
+            TextButton { text: t("Чат", "Chat"); clicked => { root.open-link("https://t.me/Geekcom_hub"); } }
+            TextButton { text: "Boosty"; clicked => { root.open-link("https://boosty.to/steamdecks"); } }
+            Label { text: root.version; color: Colors.muted; vertical-alignment: center; }
+        }
+    }
+
+    if root.close-asked && root.busy: Sheet {
+        VerticalLayout {
+            spacing: 12px;
+            Label { text: t("Работа ещё идёт", "Still working"); font-weight: 800; font-size: 20px; }
+            Label { text: t("Если закрыть окно сейчас, она остановится.", "Closing the window now will stop it."); color: Colors.muted; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 10px;
+                Button { text: t("Остановить и закрыть", "Stop and close"); clicked => { root.stop-and-close(); } }
+                Button { text: t("Продолжить", "Keep going"); primary: true; clicked => { root.close-asked = false; } }
+            }
+        }
+    }
+
+    if root.password-mode != "": Sheet {
+        fields := VerticalLayout {
+            property <bool> create: root.password-mode == "create";
+            property <string> repeated;
+            property <bool> ready: first.text != "" && !root.password-checking;
+            spacing: 12px;
+            function send() {
+                if (ready) {
+                    root.password-checking = true;
+                    root.password-given(first.text, repeated, create);
+                }
+            }
+            Label {
+                text: create ? t("Придумайте пароль", "Create a password") : t("Пароль от Steam Deck", "Steam Deck password");
+                font-weight: 800;
+                font-size: 20px;
+            }
+            Label {
+                text: create
+                    ? t("На этом Steam Deck пароля ещё нет, а без него SteamOS не обновить. Запомните его: он понадобится и дальше.", "This Steam Deck has no password yet, and SteamOS updates need one. Remember it: you will need it later.")
+                    : t("Нужен, чтобы обновить SteamOS. Не сохраняется: забудем, когда закроете окно.", "Needed to update SteamOS. Never saved: forgotten when you close the window.");
+                color: Colors.muted;
+                wrap: word-wrap;
+            }
+            first := LineEdit {
+                height: 48px;
+                font-size: 17px;
+                input-type: password;
+                placeholder-text: t("Пароль", "Password");
+                init => { self.focus(); }
+                accepted => { if (!create) { send(); } }
+            }
+            if create: LineEdit {
+                height: 48px;
+                font-size: 17px;
+                input-type: password;
+                placeholder-text: t("Ещё раз", "Once more");
+                edited(s) => { repeated = s; }
+                accepted => { send(); }
+            }
+            if root.password-error != "": Label { text: root.password-error; color: Colors.error; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: start;
+                TextButton {
+                    text: t("Показать клавиатуру", "Show keyboard");
+                    clicked => { first.focus(); root.keyboard("open"); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                Button { text: t("Отмена", "Cancel"); clicked => { root.password-mode = ""; root.keyboard("close"); } }
+                Button {
+                    text: root.password-checking ? t("Проверяем", "Checking") : create ? t("Создать", "Create") : t("Продолжить", "Continue");
+                    primary: true;
+                    enabled: ready;
+                    clicked => { send(); }
+                }
+            }
+        }
+    }
+}
